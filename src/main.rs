@@ -67,9 +67,16 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 let sp = db.create_space(name, intent)?;
                 println!("space #{}: {} ({})", sp.id, sp.name, sp.intent);
             }
+            Some("use") => {
+                let name = args.get(2).ok_or("usage: neuzot-store space use <name>")?;
+                let active = db.set_active_space(name)?;
+                println!("active space -> {active}");
+            }
             Some("list") | None => {
+                let active = db.get_active_space().unwrap_or_default();
                 for sp in db.list_spaces()? {
-                    println!("#{}  {}  — {}", sp.id, sp.name, sp.intent);
+                    let marker = if sp.name == active { "*" } else { " " };
+                    println!("{marker} #{}  {}  — {}", sp.id, sp.name, sp.intent);
                 }
             }
             Some(other) => return Err(format!("unknown space subcommand: {other}")),
@@ -124,9 +131,22 @@ fn run_cli(args: &[String]) -> Result<(), String> {
                 );
             }
         }
+        "gc" => {
+            let removed = db.gc_missing_objects()?;
+            println!("removed {removed} phantom objects");
+        }
+        "backup" => {
+            let json = db.export_snapshot_json()?;
+            if let Some(out) = args.get(1) {
+                std::fs::write(out, &json).map_err(|e| e.to_string())?;
+                println!("snapshot written to {out} ({} bytes)", json.len());
+            } else {
+                println!("{json}");
+            }
+        }
         other => {
             return Err(format!(
-                "unknown command: {other}\nusage: neuzot-store [serve | space | ingest | mirror | search | list]"
+                "unknown command: {other}\nusage: neuzot-store [serve | space | ingest | mirror | search | list | gc | backup]"
             ));
         }
     }

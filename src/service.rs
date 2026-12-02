@@ -75,4 +75,21 @@ impl NeuzotStoreService {
         let db = self.db.lock().await;
         db.touch_object(object_id).map_err(fdo::Error::Failed)
     }
+
+    async fn get_active_space(&self) -> String {
+        let db = self.db.lock().await;
+        db.get_active_space().unwrap_or_else(|_| "Inbox".to_string())
+    }
+
+    async fn set_active_space(&self, name: &str) -> fdo::Result<String> {
+        let db = self.db.lock().await;
+        db.set_active_space(name).map_err(fdo::Error::Failed)
+    }
+
+    async fn garbage_collect(&self) -> fdo::Result<u32> {
+        let db = self.db.lock().await;
+        db.gc_missing_objects()
+            .map(|n| n as u32)
+            .map_err(fdo::Error::Failed)
+    }
 }

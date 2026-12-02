@@ -73,6 +73,12 @@ impl StoreDb {
         self.conn
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE IF NOT EXISTS meta (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS spaces (
                      id INTEGER PRIMARY KEY,
                      name TEXT UNIQUE NOT NULL,
@@ -113,7 +119,82 @@ impl StoreDb {
             .map_err(|e| format!("schema init failed: {e}"))?;
 
         self.ensure_space("Inbox", "Default landing space for uncategorized objects")?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('active_space', 'Inbox')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_active_space(&self) -> Result<String, String> {
+        self.conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'active_space'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+            .map(|v| v.unwrap_or_else(|| "Inbox".to_string()))
+    }
+
+    pub fn set_active_space(&self, name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("space name cannot be empty".to_string());
+        }
+        self.ensure_space(trimmed, "")?;
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('active_space', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![trimmed],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(trimmed.to_string())
+    }
+
+    /// Remove objects whose `backing_path` no longer exists on disk (phantom object GC).
+    pub fn gc_missing_objects(&self) -> Result<usize, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, backing_path FROM objects")
+            .map_err(|e| e.to_string())?;
+        let all: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut removed = 0usize;
+        for (id, path) in all {
+            if !Path::new(&path).exists() {
+                self.conn
+                    .execute("DELETE FROM objects WHERE id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                self.conn
+                    .execute("DELETE FROM objects_fts WHERE rowid = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn export_snapshot_json(&self) -> Result<String, String> {
+        let spaces = self.list_spaces()?;
+        let objects = self.list_objects(None, 100_000)?;
+        let active_space = self.get_active_space()?;
+        let payload = serde_json::json!({
+            "version": 1,
+            "exported_at": now_unix(),
+            "active_space": active_space,
+            "spaces": spaces,
+            "objects": objects,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
     }
 
     fn ensure_space(&self, name: &str, intent: &str) -> Result<i64, String> {
@@ -185,8 +266,10 @@ impl StoreDb {
         space_name: &str,
     ) -> Result<StoreObject, String> {
         let now = now_unix();
+        let active;
         let space = if space_name.trim().is_empty() {
-            "Inbox"
+            active = self.get_active_space()?;
+            active.as_str()
         } else {
             space_name.trim()
         };
@@ -553,5 +636,34 @@ mod tests {
         let listed = db.list_objects(None, 10).unwrap();
         assert_eq!(listed[0].id, first.id);
         assert_eq!(listed[1].id, second.id);
+    }
+
+    #[test]
+    fn active_space_auto_assigns_when_space_empty() {
+        let db = StoreDb::open_in_memory().unwrap();
+        db.set_active_space("Research").unwrap();
+        assert_eq!(db.get_active_space().unwrap(), "Research");
+
+        let obj = db
+            .upsert_object("paper.pdf", "/tmp/paper.pdf", "application/pdf", &[], "")
+            .unwrap();
+        assert_eq!(obj.spaces, vec!["Research"]);
+    }
+
+    #[test]
+    fn gc_removes_phantom_objects_whose_files_disappeared() {
+        let db = StoreDb::open_in_memory().unwrap();
+        db.upsert_object(
+            "ghost.txt",
+            "/tmp/definitely-does-not-exist-neuzot-99999.txt",
+            "text/plain",
+            &[],
+            "Inbox",
+        )
+        .unwrap();
+        assert_eq!(db.list_objects(None, 10).unwrap().len(), 1);
+        let removed = db.gc_missing_objects().unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(db.list_objects(None, 10).unwrap().len(), 0);
     }
 }
